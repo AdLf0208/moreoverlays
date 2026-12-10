@@ -1,0 +1,22 @@
+id = "moreoverlays"
+name = "More Overlays Updated"
+version = "0.1.2"
+description = """A port of More Overlays Updated 1.24.2 for Horizon. Carries both client renderers: the
+chunk-boundary overlay (four modes NONE/CORNERS/GRID/REGIONS on the jar's F9 key, edge red 0xFF0000,
+grid green 0x00FF00, middle yellow 0xFFFF00) and the light/mob-spawn overlay. F7 cycles the light overlay
+off -> crosses -> numbers; each scanned cell's stored block/sky light is read from the client level and
+mapped by the jar's own getSpawnModeAt rule: lit/safe (no cross, green number), dark with sky (yellow
+cross), dark without sky (red cross). Slice 3 reads the package's own config file
+(config/moreoverlays/config.cfg): light.saveLevel, the light.* ranges, spawn_numbers, the render_*
+colours and the chunkbounds settings all come from the file, clamped to the jar's declared ranges,
+with the jar's defaults when the file is absent. The JEI item-search overlay and the config screen
+stay unported."""
+authors = ["feldim2425", "RiDGo8", "AdLf0208"]
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
