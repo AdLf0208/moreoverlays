@@ -77,6 +77,14 @@ def count(path: str, box: str = "") -> dict:
         # the colour rule, so the light legs sample below it. The chunk legs use
         # the original box (their coloured lines sit higher in the frame).
         y0 = int(height * 0.30)
+    if box == "low":
+        # The sealed-cavity frames put their crosses below the light box (the
+        # cavity is two blocks under the eye) while the hotbar and the held item
+        # sit at the bottom and the right. Sample the middle-lower world region:
+        # wide enough for the cavity field, clear of both.
+        x1 = int(width * 0.70)
+        y0 = int(height * 0.30)
+        y1 = int(height * 0.90)
     red = green = yellow = blue = 0
     for y in range(y0, y1):
         row = y * width * channels

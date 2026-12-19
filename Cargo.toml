@@ -3,7 +3,7 @@
 # authors feldim2425, RiDGo8) for Minecraft Java 26.3 at the campaign pin.
 # Clean-room Rust rewrite from the cached jar's own classes/data (FINDINGS in notes.md).
 name = "moreoverlays"
-version = "0.1.1"
+version = "0.1.6"
 edition = "2024"
 license = "MIT"
 description = "More Overlays Updated for Horizon: chunk-boundary and light/mob-spawn client overlays"

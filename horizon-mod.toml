@@ -1,6 +1,6 @@
 id = "moreoverlays"
 name = "More Overlays Updated"
-version = "0.1.2"
+version = "0.1.6"
 description = """A port of More Overlays Updated 1.24.2 for Horizon. Carries both client renderers: the
 chunk-boundary overlay (four modes NONE/CORNERS/GRID/REGIONS on the jar's F9 key, edge red 0xFF0000,
 grid green 0x00FF00, middle yellow 0xFFFF00) and the light/mob-spawn overlay. F7 cycles the light overlay
@@ -9,8 +9,15 @@ mapped by the jar's own getSpawnModeAt rule: lit/safe (no cross, green number), 
 cross), dark without sky (red cross). Slice 3 reads the package's own config file
 (config/moreoverlays/config.cfg): light.saveLevel, the light.* ranges, spawn_numbers, the render_*
 colours and the chunkbounds settings all come from the file, clamped to the jar's declared ranges,
-with the jar's defaults when the file is absent. The JEI item-search overlay and the config screen
-stay unported."""
+with the jar's defaults when the file is absent. The light scan covers the jar's
+configured volume (light.uprange/downrange/hrange, with its behind-the-player clamp),
+spread over frames by a measured read budget. light.ignoreLayer now also skips the
+headroom test, as the jar's checkCollision does. The collision test is the jar's exact
+one: the 0.3..0.7 middle column and its one-block-up copy must be collision- and
+liquid-free, so a water or snow-layer cell draws no cross. The two below-block tests
+are the jar's too: an empty block below vetoes the cell, and the 2x2x2 box of the
+block below must hold no liquid, so a waterlogged slab under a spawnable cell stops
+its cross. The JEI item-search overlay and the config screen stay unported."""
 authors = ["feldim2425", "RiDGo8", "AdLf0208"]
 api = "0.2"
 side = "client"
@@ -18,5 +25,5 @@ capabilities = ["registries"]
 
 [native]
 game = "26.3"
-horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
+horizon = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

@@ -631,6 +631,12 @@ pub fn plan_light(samples: &[LightSample], cfg: LightConfig) -> Vec<Line> {
     let mut out = Vec::new();
     let width = cfg.line_width.max(1) as f32;
     for s in samples {
+        // The view's line capacity is a runtime value; stop before the batch
+        // could outgrow it. Samples arrive nearest-first, so the closest cells
+        // are the ones kept.
+        if out.len() >= MAX_LIGHT_LINES {
+            break;
+        }
         let mode = spawn_mode(s.block, s.sky, cfg.save_level);
         let color = mode_color_in(mode, &cfg);
         let cx = s.x as f64 + 0.5;
@@ -818,6 +824,383 @@ pub fn config_text(cfg: &OverlayConfig) -> String {
     out.push_str(&format!("chunkbounds.radius={}\n", cfg.edge_radius));
     out.push_str(&format!("chunkbounds.middle={}\n", cfg.show_middle));
     out
+}
+
+// ---------------------------------------------------------------------------
+// Slice 5: the scan volume.
+//
+// The jar's `LightScannerBase.update(player)` scans a box around the player:
+//   y from py - downrange to py + uprange, and every horizontal direction
+//   hrange blocks, except that when hrange > 5 and the view is roughly
+//   horizontal (`getRotationVector().y` in (-0.5, 0.5)) the range BEHIND the
+//   player's facing is clamped to 5 ("Show fewer light overlays behind
+//   player"). `getSpawnModeAt` additionally rejects a cell whose block below
+//   is empty. The port already reads the three settings from the config file;
+//   this slice spends them, spreads the reads over frames, and caps the lines.
+
+/// Which way the player faces horizontally, as Minecraft's `Direction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Facing {
+    North,
+    East,
+    South,
+    West,
+}
+
+/// The horizontal facing for a yaw in degrees. Minecraft's yaw is 0 facing
+/// south (+Z), 90 west (-X), 180 north (-Z), 270 east (+X), in 90-degree
+/// quadrants centred on those values (`Direction.fromYRot`).
+pub fn facing_from_yaw(yaw: f32) -> Facing {
+    let yaw = yaw.rem_euclid(360.0);
+    match yaw {
+        y if y < 45.0 => Facing::South,
+        y if y < 135.0 => Facing::West,
+        y if y < 225.0 => Facing::North,
+        y if y < 315.0 => Facing::East,
+        _ => Facing::South,
+    }
+}
+
+/// The half-extents the jar scans around the player's feet cell, one field per
+/// direction, in blocks. `down`/`up` are relative to the feet cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanVolume {
+    pub west: i32,
+    pub east: i32,
+    pub north: i32,
+    pub south: i32,
+    pub down: i32,
+    pub up: i32,
+}
+
+impl ScanVolume {
+    /// Every position in the box.
+    pub fn cells(&self) -> u64 {
+        let x = (self.west.max(0) + self.east.max(0) + 1) as u64;
+        let z = (self.north.max(0) + self.south.max(0) + 1) as u64;
+        let y = (self.down.max(0) + self.up.max(0) + 1) as u64;
+        x * z * y
+    }
+
+    /// Every offset in the box, nearest to the origin first. The order is
+    /// what makes a budgeted pass useful: the cells closest to the player are
+    /// drawn first, and the tie-break is total so two runs agree.
+    pub fn offsets(&self) -> Vec<[i32; 3]> {
+        let (w, e) = (self.west.max(0), self.east.max(0));
+        let (n, s) = (self.north.max(0), self.south.max(0));
+        let (d, u) = (self.down.max(0), self.up.max(0));
+        let mut out = Vec::with_capacity(self.cells() as usize);
+        for dx in -w..=e {
+            for dy in -d..=u {
+                for dz in -n..=s {
+                    out.push([dx, dy, dz]);
+                }
+            }
+        }
+        let dist = |o: &[i32; 3]| (o[0] * o[0] + o[1] * o[1] + o[2] * o[2]) as i64;
+        out.sort_by_key(|o| (dist(o), o[1], o[2], o[0]));
+        out
+    }
+}
+
+/// The volume one scan pass covers, from the config's three ranges and the
+/// player's view (the jar's `update`).
+pub fn scan_volume(cfg: &OverlayConfig, facing: Facing, pitch: f32) -> ScanVolume {
+    let h = cfg.hrange.max(0);
+    let mut v = ScanVolume {
+        west: h,
+        east: h,
+        north: h,
+        south: h,
+        down: cfg.downrange.max(0),
+        up: cfg.uprange.max(0),
+    };
+    // "Show fewer light overlays behind player": only a wide scan of a roughly
+    // horizontal view (rotationVector.y = -sin(pitch) in (-0.5, 0.5), i.e.
+    // |pitch| < 30 degrees) clamps the side behind the facing to 5.
+    if cfg.hrange > 5 && pitch.to_radians().sin().abs() < 0.5 {
+        match facing {
+            Facing::North => v.south = v.south.min(5),
+            Facing::East => v.west = v.west.min(5),
+            Facing::South => v.north = v.north.min(5),
+            Facing::West => v.east = v.east.min(5),
+        }
+    }
+    v
+}
+
+/// The most cells one frame scans. The jar's default volume is
+/// `33 x 21 x 33 = 22,869` cells, so one frame never reads them all: a pass
+/// is spread over frames and the overlay fills in nearest-first.
+pub const SCAN_CELLS_PER_FRAME: usize = 512;
+
+/// One frame's share of a scan pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Batch {
+    /// First offset index of this frame.
+    pub start: usize,
+    /// One past the last offset index of this frame.
+    pub end: usize,
+    /// Where the next frame starts (0 once a pass completes).
+    pub next: usize,
+    /// Whether this frame finished a whole pass, so its buffer is complete.
+    pub completes_pass: bool,
+}
+
+/// Take one budgeted batch from a pass of `total` offsets at `cursor`.
+pub fn next_batch(cursor: usize, total: usize, budget: usize) -> Batch {
+    if total == 0 {
+        return Batch {
+            start: 0,
+            end: 0,
+            next: 0,
+            completes_pass: true,
+        };
+    }
+    // A budget of 0 still advances one cell: a scan that never moves would
+    // re-read the same cells forever and never complete a pass.
+    let cursor = cursor.min(total);
+    let end = cursor.saturating_add(budget.max(1)).min(total);
+    let completes_pass = end == total;
+    Batch {
+        start: cursor,
+        end,
+        next: if completes_pass { 0 } else { end },
+        completes_pass,
+    }
+}
+
+/// How many frames one whole pass of `total` offsets takes at `budget` cells
+/// per frame.
+pub fn pass_frames(total: usize, budget: usize) -> usize {
+    if total == 0 {
+        return 1;
+    }
+    total.div_ceil(budget.max(1))
+}
+
+/// Whether a scanned cell can hold a spawn: the cell itself is replaceable
+/// (air-like) and the block below passes the jar's two `getSpawnModeAt` tests.
+///
+/// The jar rejects the cell when `Level.isEmptyBlock(pos.below())` is true and
+/// again when `containsAnyLiquid(new AABB(pos.below()))` is true;
+/// `below_empty` and `below_liquid` are those two facts, supplied by the glue
+/// from the pin's block-state text and fluid reads (the liquid over
+/// [`below_box_cells`]). The collision and headroom halves of the check are
+/// [`check_collision`]'s.
+pub fn spawn_candidate(cell_replaceable: bool, below_empty: bool, below_liquid: bool) -> bool {
+    cell_replaceable && !below_empty && !below_liquid
+}
+
+/// The most world lines one frame's light overlay plans. The draw context's
+/// line capacity is a runtime value, so this conservative cap keeps a
+/// whole-volume overlay from planning a batch the view cannot take; the
+/// samples arrive nearest-first, so the cap keeps the closest cells.
+pub const MAX_LIGHT_LINES: usize = 4096;
+
+// ---------------------------------------------------------------------------
+// Slice 6: the remaining light-overlay vetoes.
+//
+// The jar consults three settings this port already parses and writes:
+//   light.ignoreLayer     `LightScannerVanilla.checkCollision` skips the head
+//                         room half of its box test ("Ignore if there in no 2
+//                         Block space to spawn. (Less lag if true)");
+//   light.ignoreSpawnList `LightScannerBase.shouldCheck` skips the biome spawn
+//                         list, but a client short-circuits to true first;
+//   light.simpleCheck     the placement gate tries the zombie alone instead of
+//                         every monster entity type.
+// The rules below are the pure decisions; the glue supplies the level facts.
+
+/// Whether a spawn cell has the two-block space the jar requires.
+///
+/// The feet cell's own collision is checked by [`spawn_candidate`]; this is the
+/// head room above it. `light.ignoreLayer` skips that half of the jar's
+/// `checkCollision`, so a solid ceiling no longer vetoes the cell.
+pub fn headroom_ok(above_replaceable: bool, ignore_layer: bool) -> bool {
+    ignore_layer || above_replaceable
+}
+
+/// The jar's `LightScannerBase.shouldCheck`: whether a column is worth scanning.
+///
+/// A client always answers true: the jar returns on `Level.isClientSide`
+/// before it reads the setting. `ignore_spawn_list` therefore only decides a
+/// server-side scan, where `biome_has_monsters` stands for
+/// `creatureProbability > 0 && !getMobs(MONSTER).isEmpty()`.
+pub fn should_check(ignore_spawn_list: bool, on_client: bool, biome_has_monsters: bool) -> bool {
+    on_client || ignore_spawn_list || biome_has_monsters
+}
+
+/// The jar's placement gate in `LightScannerVanilla.getSpawnModeAt`.
+///
+/// With `light.simpleCheck` only the zombie's `ON_GROUND` rule is tried;
+/// otherwise every monster entity type's rule must be tried until one passes.
+pub fn placement_ok(simple_check: bool, zombie_ok: bool, any_monster_ok: bool) -> bool {
+    if simple_check {
+        zombie_ok
+    } else {
+        any_monster_ok
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slice 7: the exact collision and liquid test of `LightScannerVanilla.checkCollision`.
+//
+// The jar's rule, read from its bytecode (javap -p -c of the cached jar):
+//   state(pos).isCollisionShapeFullBlock                        -> false
+//   !ignoreLayer && state(above).isCollisionShapeFullBlock     -> false
+//   isEmptyBlock(pos) && (ignoreLayer || isEmptyBlock(above))  -> true
+//   box = TEST_BB.move(pos)                       // AABB(0.3, 0, 0.3, 0.7, 1, 0.7)
+//   getBlockCollisions(null, box) non-empty || containsAnyLiquid(box) -> false
+//   ignoreLayer                                          -> true
+//   getBlockCollisions(null, box.above()) non-empty
+//       || containsAnyLiquid(box.above())                 -> false, else true
+// The port used to approximate this with `replaceable` at three positions;
+// these rules take the jar's branches and the glue supplies each fact from
+// the pin's collision and fluid reads.
+
+/// The jar's `TEST_BB` horizontal inset: the tested column is 0.3 ..= 0.7.
+pub const TEST_BOX_MIN_XZ: f64 = 0.3;
+/// The jar's `TEST_BB` upper horizontal bound.
+pub const TEST_BOX_MAX_XZ: f64 = 0.7;
+
+/// The jar's `TEST_BB` moved to `pos`: a 0.4 x 1.0 x 0.4 column in the cell's middle.
+pub fn test_box(pos: [i32; 3]) -> [f64; 6] {
+    let [x, y, z] = [pos[0] as f64, pos[1] as f64, pos[2] as f64];
+    [
+        x + TEST_BOX_MIN_XZ,
+        y,
+        z + TEST_BOX_MIN_XZ,
+        x + TEST_BOX_MAX_XZ,
+        y + 1.0,
+        z + TEST_BOX_MAX_XZ,
+    ]
+}
+
+/// The one-block-up copy `checkCollision` tests when `light.ignoreLayer` is off.
+pub fn headroom_box(pos: [i32; 3]) -> [f64; 6] {
+    let [x0, y0, z0, x1, y1, z1] = test_box(pos);
+    [x0, y0 + 1.0, z0, x1, y1 + 1.0, z1]
+}
+
+/// `Block.isShapeFullBlock`: the union of the collision boxes is the whole cube.
+pub fn is_full_block(boxes: &[[f64; 6]]) -> bool {
+    let Some(first) = boxes.first() else {
+        return false;
+    };
+    let mut lo = [first[0], first[1], first[2]];
+    let mut hi = [first[3], first[4], first[5]];
+    for b in boxes {
+        lo[0] = lo[0].min(b[0]);
+        lo[1] = lo[1].min(b[1]);
+        lo[2] = lo[2].min(b[2]);
+        hi[0] = hi[0].max(b[3]);
+        hi[1] = hi[1].max(b[4]);
+        hi[2] = hi[2].max(b[5]);
+    }
+    lo == [0.0; 3] && hi == [1.0; 3]
+}
+
+/// `Level.isEmptyBlock`: the jar's own air test (`BlockState.isAir`), from the
+/// canonical state text (`minecraft:air`, `minecraft:cave_air`, `minecraft:void_air`).
+pub fn is_air_name(text: &str) -> bool {
+    let name = text.split(['[', '{']).next().unwrap_or(text);
+    matches!(
+        name,
+        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+    )
+}
+
+/// `LevelReader.containsAnyLiquid` over a box exactly one block tall: vanilla
+/// floors both endpoints inclusively, so a box `y .. y+1` reads the cell at `y`
+/// AND the cell at `y+1`.
+pub fn liquid_in_box(min_cell_liquid: bool, max_cell_liquid: bool) -> bool {
+    min_cell_liquid || max_cell_liquid
+}
+
+/// The cells `LevelReader.containsAnyLiquid` reads for the unit box of the
+/// block below `pos` (the jar's `new AABB(pos.below())`).
+///
+/// Both floored endpoints are inclusive, so `[x, y-1, z] .. [x+1, y, z+1]`
+/// covers `x..=x+1`, `y-1..=y`, `z..=z+1`: the below layer and the cell's own
+/// layer, 2x2 each. The pin's own `horizon-world/src/fluid_occupancy.rs`
+/// documents the same inclusive floors for `LevelReader.findBlocksIn`.
+pub fn below_box_cells(pos: [i32; 3]) -> [[i32; 3]; 8] {
+    let [x, y, z] = pos;
+    let mut cells = [[0; 3]; 8];
+    let mut i = 0;
+    for dy in -1..=0 {
+        for dx in 0..=1 {
+            for dz in 0..=1 {
+                cells[i] = [x + dx, y + dy, z + dz];
+                i += 1;
+            }
+        }
+    }
+    cells
+}
+
+/// The facts the jar's `checkCollision` reads for one cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CollisionFacts {
+    /// The cell's own collision shape is a full cube.
+    pub cell_full: bool,
+    /// The cell above is a full cube.
+    pub above_full: bool,
+    /// `Level.isEmptyBlock(cell)`.
+    pub cell_empty: bool,
+    /// `Level.isEmptyBlock(above)`.
+    pub above_empty: bool,
+    /// `getBlockCollisions(null, TEST_BB)` found a shape.
+    pub box_collides: bool,
+    /// `containsAnyLiquid(TEST_BB)`.
+    pub box_liquid: bool,
+    /// `getBlockCollisions(null, TEST_BB.above())` found a shape.
+    pub headroom_collides: bool,
+    /// `containsAnyLiquid(TEST_BB.above())`.
+    pub headroom_liquid: bool,
+}
+
+/// Why `checkCollision` refused a cell, or that it accepted it. The glue counts
+/// the two veto reasons so the parsed readback says which half decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollisionVerdict {
+    Pass,
+    VetoCollision,
+    VetoLiquid,
+}
+
+impl CollisionVerdict {
+    /// Whether the jar accepts the cell.
+    pub fn passed(self) -> bool {
+        self == Self::Pass
+    }
+}
+
+/// The jar's `LightScannerVanilla.checkCollision`, branch for branch.
+pub fn check_collision(facts: CollisionFacts, ignore_layer: bool) -> CollisionVerdict {
+    use CollisionVerdict::{Pass, VetoCollision, VetoLiquid};
+    if facts.cell_full || (!ignore_layer && facts.above_full) {
+        return VetoCollision;
+    }
+    if facts.cell_empty && (ignore_layer || facts.above_empty) {
+        return Pass;
+    }
+    if facts.box_collides {
+        return VetoCollision;
+    }
+    if facts.box_liquid {
+        return VetoLiquid;
+    }
+    if ignore_layer {
+        return Pass;
+    }
+    if facts.headroom_collides {
+        return VetoCollision;
+    }
+    if facts.headroom_liquid {
+        return VetoLiquid;
+    }
+    Pass
 }
 
 #[cfg(test)]
@@ -1316,9 +1699,452 @@ mod tests {
             should_stat(20, 10),
             "every whole interval after that stats again"
         );
+        assert!(should_stat(5, 1), "an interval of 1 stats every tick");
+    }
+
+    // ---- slice 5: the scan volume (written red first) ----
+
+    fn cfg_with(hrange: i32, uprange: i32, downrange: i32) -> OverlayConfig {
+        OverlayConfig {
+            hrange,
+            uprange,
+            downrange,
+            ..OverlayConfig::default()
+        }
+    }
+
+    #[test]
+    fn facing_follows_minecrafts_yaw_quadrants() {
+        // Direction.fromYRot: 0 faces south (+Z), 90 west (-X), 180 north (-Z),
+        // 270 east (+X); each quadrant is centred on those values.
+        assert_eq!(facing_from_yaw(0.0), Facing::South);
+        assert_eq!(facing_from_yaw(90.0), Facing::West);
+        assert_eq!(facing_from_yaw(180.0), Facing::North);
+        assert_eq!(facing_from_yaw(270.0), Facing::East);
+        assert_eq!(facing_from_yaw(350.0), Facing::South, "wraps past 315");
+        assert_eq!(facing_from_yaw(-90.0), Facing::East, "negative yaw wraps");
+    }
+
+    #[test]
+    fn behind_the_player_is_clamped_to_five_when_looking_flat() {
+        // LightScannerBase: hrange > 5 and |rotationVector.y| < 0.5 (pitch within
+        // 30 degrees) -> the side BEHIND getDirection() is 5: facing south clamps
+        // north, facing north clamps south, facing east clamps west, west clamps east.
+        let flat = scan_volume(&cfg_with(16, 4, 16), Facing::South, 10.0);
+        assert_eq!(flat.north, 5, "facing south clamps the north (behind) side");
+        assert_eq!(flat.south, 16);
+        assert_eq!((flat.east, flat.west), (16, 16));
+        let north = scan_volume(&cfg_with(16, 4, 16), Facing::North, 0.0);
+        assert_eq!(north.south, 5, "facing north clamps the south side");
+        let east = scan_volume(&cfg_with(16, 4, 16), Facing::East, 0.0);
+        assert_eq!(east.west, 5, "facing east clamps the west side");
+        let west = scan_volume(&cfg_with(16, 4, 16), Facing::West, 0.0);
+        assert_eq!(west.east, 5, "facing west clamps the east side");
+    }
+
+    #[test]
+    fn no_clamp_when_looking_down_or_hrange_is_small() {
+        // Looking steeply down (the light-room view) is not "roughly horizontal":
+        // |rotationVector.y| >= 0.5, so every side keeps hrange.
+        let down = scan_volume(&cfg_with(16, 4, 16), Facing::South, 60.0);
+        assert_eq!(down.south, 16, "a steep view keeps the full range behind");
+        let small = scan_volume(&cfg_with(5, 4, 16), Facing::South, 0.0);
+        assert_eq!(
+            small.south, 5,
+            "hrange 5 is not clamped (the rule needs > 5)"
+        );
+    }
+
+    #[test]
+    fn scan_volume_reads_the_config_ranges() {
+        let v = scan_volume(&cfg_with(9, 2, 3), Facing::South, 60.0);
+        assert_eq!(
+            v,
+            ScanVolume {
+                west: 9,
+                east: 9,
+                north: 9,
+                south: 9,
+                down: 3,
+                up: 2,
+            },
+            "the three light.*range settings are the volume, per direction"
+        );
+        assert_eq!(v.cells(), 19 * 19 * 6);
+    }
+
+    #[test]
+    fn volume_cells_multiplies_the_three_extents() {
+        assert_eq!(
+            ScanVolume {
+                west: 4,
+                east: 4,
+                north: 4,
+                south: 4,
+                down: 0,
+                up: 0,
+            }
+            .cells(),
+            81,
+            "one layer at hrange 4 is a 9x9 window"
+        );
+        assert_eq!(
+            ScanVolume {
+                west: 16,
+                east: 16,
+                north: 16,
+                south: 16,
+                down: 16,
+                up: 4,
+            }
+            .cells(),
+            22_869,
+            "the jar's defaults are 33 x 21 x 33"
+        );
+    }
+
+    #[test]
+    fn offsets_cover_every_cell_once_nearest_first() {
+        let v = ScanVolume {
+            west: 1,
+            east: 1,
+            north: 1,
+            south: 1,
+            down: 1,
+            up: 1,
+        };
+        let offs = v.offsets();
+        assert_eq!(offs.len(), 27, "3 x 3 x 3");
+        assert_eq!(offs[0], [0, 0, 0], "the origin is the nearest cell");
+        let mut sorted = offs.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 27, "every cell exactly once");
+        let dist = |o: &[i32; 3]| o[0] * o[0] + o[1] * o[1] + o[2] * o[2];
         assert!(
-            should_stat(5, 1),
-            "an interval of 1 stats every tick"
+            offs.windows(2).all(|w| dist(&w[0]) <= dist(&w[1])),
+            "nearest first, so a budgeted pass keeps the closest cells"
+        );
+    }
+
+    #[test]
+    fn a_frame_scans_at_most_its_budget() {
+        let first = next_batch(0, 22_869, SCAN_CELLS_PER_FRAME);
+        assert_eq!((first.start, first.end), (0, 512));
+        assert_eq!(first.next, 512);
+        assert!(!first.completes_pass);
+        let last = next_batch(22_528, 22_869, 512);
+        assert_eq!(
+            (last.start, last.end),
+            (22_528, 22_869),
+            "the tail is short"
+        );
+        assert_eq!(last.next, 0, "a completed pass wraps to the start");
+        assert!(last.completes_pass);
+    }
+
+    #[test]
+    fn a_whole_default_volume_takes_forty_five_frames() {
+        assert_eq!(pass_frames(22_869, SCAN_CELLS_PER_FRAME), 45);
+        assert_eq!(pass_frames(81, SCAN_CELLS_PER_FRAME), 1);
+        assert_eq!(
+            pass_frames(0, SCAN_CELLS_PER_FRAME),
+            1,
+            "nothing is one frame"
+        );
+    }
+
+    #[test]
+    fn spawn_candidate_needs_a_replaceable_cell_over_non_empty_dry_ground() {
+        assert!(
+            spawn_candidate(true, false, false),
+            "an air cell over a solid, dry block can hold a spawn"
+        );
+        assert!(
+            !spawn_candidate(true, true, false),
+            "the jar rejects a cell whose block below is empty"
+        );
+        assert!(
+            !spawn_candidate(true, false, true),
+            "the jar rejects a cell whose block below holds a liquid, even when it is not empty"
+        );
+        assert!(
+            !spawn_candidate(false, false, false),
+            "a solid cell holds no spawn"
+        );
+    }
+
+    #[test]
+    fn light_lines_stop_at_the_cap() {
+        // A whole-volume dark room would plan two lines per cell plus digit
+        // lines; the cap keeps the nearest cells inside the draw capacity.
+        let many: Vec<LightSample> = (0..MAX_LIGHT_LINES as i32)
+            .map(|i| LightSample {
+                x: i,
+                y: 70,
+                z: 0,
+                block: 0,
+                sky: 0,
+            })
+            .collect();
+        let got = plan_light(&many, LightConfig::default());
+        assert!(
+            got.len() <= MAX_LIGHT_LINES,
+            "planned {} lines, over the cap",
+            got.len()
+        );
+    }
+
+    // ---- slice 6: the remaining light-overlay vetoes (written red first) ----
+
+    #[test]
+    fn ignore_layer_skips_the_headroom_test() {
+        assert!(headroom_ok(true, false), "a free headroom always passes");
+        assert!(headroom_ok(true, true));
+        assert!(
+            headroom_ok(false, true),
+            "light.ignoreLayer=true skips the solid-ceiling veto"
+        );
+        assert!(
+            !headroom_ok(false, false),
+            "by default a solid block above the cell vetoes it, as the jar's two-block test does"
+        );
+    }
+
+    #[test]
+    fn should_check_follows_the_jars_client_and_spawn_list_branches() {
+        assert!(
+            should_check(false, true, false),
+            "the jar's client path answers true before it reads the setting"
+        );
+        assert!(
+            should_check(true, false, false),
+            "ignoreSpawnList=true skips the biome list on the server path"
+        );
+        assert!(
+            should_check(false, false, true),
+            "a biome with monster spawners is scanned"
+        );
+        assert!(
+            !should_check(false, false, false),
+            "a biome without monster spawners vetoes the column"
+        );
+    }
+
+    #[test]
+    fn simple_check_narrows_the_placement_gate_to_the_zombie() {
+        assert!(
+            placement_ok(true, true, false),
+            "simpleCheck=true accepts on the zombie rule alone"
+        );
+        assert!(
+            !placement_ok(true, false, true),
+            "another monster passing does not rescue the simple zombie check"
+        );
+        assert!(
+            placement_ok(false, false, true),
+            "the full check accepts when any monster type passes"
+        );
+        assert!(!placement_ok(false, false, false), "no type passes");
+    }
+
+    // ---- slice 7: the exact collision + liquid test (written red first) ----
+
+    #[test]
+    fn test_box_is_the_jars_inset_column() {
+        assert_eq!(
+            test_box([8, 51, 12]),
+            [8.3, 51.0, 12.3, 8.7, 52.0, 12.7],
+            "TEST_BB is AABB(0.3, 0, 0.3, 0.7, 1, 0.7) moved to the cell"
+        );
+    }
+
+    #[test]
+    fn headroom_box_is_the_same_box_one_block_up() {
+        assert_eq!(
+            headroom_box([8, 51, 12]),
+            [8.3, 52.0, 12.3, 8.7, 53.0, 12.7],
+            "the headroom copy is TEST_BB one block up, as the second collision test reads it"
+        );
+    }
+
+    #[test]
+    fn full_block_is_the_whole_cube_of_the_union_bounds() {
+        assert!(is_full_block(&[[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]));
+        assert!(
+            is_full_block(&[
+                [0.0, 0.0, 0.0, 1.0, 0.5, 1.0],
+                [0.0, 0.5, 0.0, 1.0, 1.0, 1.0],
+            ]),
+            "a shape made of two halves still fills the cube"
+        );
+        assert!(
+            !is_full_block(&[[0.0, 0.0, 0.0, 1.0, 0.125, 1.0]]),
+            "a snow layer's low shape is not a full block"
+        );
+        assert!(
+            !is_full_block(&[]),
+            "no collision shape is not a full block"
+        );
+    }
+
+    #[test]
+    fn air_names_are_the_three_air_blocks() {
+        assert!(is_air_name("minecraft:air"));
+        assert!(is_air_name("minecraft:cave_air"));
+        assert!(is_air_name("minecraft:void_air"));
+        assert!(
+            !is_air_name("minecraft:water[level=0]"),
+            "water is not empty, however replaceable it is"
+        );
+        assert!(!is_air_name(
+            "minecraft:oak_slab[type=bottom,waterlogged=true]"
+        ));
+    }
+
+    #[test]
+    fn liquid_box_reads_both_floored_endpoints() {
+        // containsAnyLiquid floors both endpoints inclusively: a y .. y+1 box
+        // reads the cell at y AND the cell at y+1.
+        assert!(liquid_in_box(true, false), "a liquid at the lower cell");
+        assert!(
+            liquid_in_box(false, true),
+            "a liquid at the upper floored endpoint counts too"
+        );
+        assert!(!liquid_in_box(false, false));
+    }
+
+    #[test]
+    fn check_collision_rejects_a_full_cell() {
+        let facts = CollisionFacts {
+            cell_full: true,
+            cell_empty: true,
+            ..CollisionFacts::default()
+        };
+        assert_eq!(
+            check_collision(facts, true),
+            CollisionVerdict::VetoCollision,
+            "a full-block cell is refused before any ignoreLayer branch"
+        );
+    }
+
+    #[test]
+    fn check_collision_rejects_a_full_headroom_unless_ignored() {
+        let facts = CollisionFacts {
+            above_full: true,
+            cell_empty: true,
+            above_empty: true,
+            ..CollisionFacts::default()
+        };
+        assert_eq!(
+            check_collision(facts, false),
+            CollisionVerdict::VetoCollision,
+            "a full block above the cell vetoes the spawn"
+        );
+        assert_eq!(
+            check_collision(facts, true),
+            CollisionVerdict::Pass,
+            "light.ignoreLayer skips that headroom veto"
+        );
+    }
+
+    #[test]
+    fn check_collision_passes_an_empty_cell_with_free_headroom() {
+        let facts = CollisionFacts {
+            cell_empty: true,
+            above_empty: true,
+            ..CollisionFacts::default()
+        };
+        assert_eq!(check_collision(facts, false), CollisionVerdict::Pass);
+    }
+
+    #[test]
+    fn check_collision_vetoes_liquid_in_the_feet_box() {
+        let dry = CollisionFacts::default();
+        assert_eq!(check_collision(dry, false), CollisionVerdict::Pass);
+        let wet = CollisionFacts {
+            box_liquid: true,
+            ..dry
+        };
+        assert_eq!(
+            check_collision(wet, false),
+            CollisionVerdict::VetoLiquid,
+            "a liquid in TEST_BB refuses the cell, as containsAnyLiquid(box) does"
+        );
+    }
+
+    #[test]
+    fn check_collision_vetoes_liquid_in_the_headroom_box() {
+        let facts = CollisionFacts {
+            headroom_liquid: true,
+            ..CollisionFacts::default()
+        };
+        assert_eq!(
+            check_collision(facts, false),
+            CollisionVerdict::VetoLiquid,
+            "the one-block-up copy is liquid-tested too"
+        );
+    }
+
+    #[test]
+    fn check_collision_vetoes_a_shape_in_each_box() {
+        let feet = CollisionFacts {
+            box_collides: true,
+            ..CollisionFacts::default()
+        };
+        assert_eq!(
+            check_collision(feet, false),
+            CollisionVerdict::VetoCollision
+        );
+        let head = CollisionFacts {
+            headroom_collides: true,
+            ..CollisionFacts::default()
+        };
+        assert_eq!(
+            check_collision(head, false),
+            CollisionVerdict::VetoCollision
+        );
+    }
+
+    // ---- slice 8: the below-block tests of getSpawnModeAt (written red first) ----
+
+    #[test]
+    fn below_box_cells_are_the_inclusive_floored_corners() {
+        let cells = below_box_cells([8, 51, 12]);
+        let mut set = cells.to_vec();
+        set.sort_unstable();
+        set.dedup();
+        assert_eq!(set.len(), 8, "the unit box reads eight distinct cells");
+        assert_eq!(
+            set,
+            vec![
+                [8, 50, 12],
+                [8, 50, 13],
+                [8, 51, 12],
+                [8, 51, 13],
+                [9, 50, 12],
+                [9, 50, 13],
+                [9, 51, 12],
+                [9, 51, 13],
+            ],
+            "x..=x+1, y-1..=y, z..=z+1: both floored endpoints are inclusive"
+        );
+    }
+
+    #[test]
+    fn below_box_liquid_reads_the_cells_beyond_the_below_block() {
+        // The cell's own layer and the +x/+z neighbours are inside the box
+        // vanilla iterates, so a fluid there vetoes exactly as one directly
+        // under the cell does.
+        let wet_far_corner = |p: [i32; 3]| p == [9, 51, 13];
+        assert!(
+            below_box_cells([8, 51, 12]).into_iter().any(wet_far_corner),
+            "a fluid in the far upper corner of the below box counts"
+        );
+        let dry = |_: [i32; 3]| false;
+        assert!(
+            !below_box_cells([8, 51, 12]).into_iter().any(dry),
+            "no fluid anywhere in the box is no liquid"
         );
     }
 }
