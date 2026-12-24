@@ -1,14 +1,17 @@
 [package]
-# Port of More Overlays Updated 1.24.2 (r8420/MoreOverlays-updated, MIT; original
-# authors feldim2425, RiDGo8) for Minecraft Java 26.4.1 at the campaign pin.
-# Clean-room Rust rewrite from the cached jar's own classes/data (FINDINGS in notes.md).
-name = "moreoverlays"
-version = "0.1.29"
+# Port of Inventory Tweaks - ReFoxed 1.21.1-1.4.0 (JDKDigital/InvTweaksRefoxed,
+# commit e441747c289b46376980f03f3858a5269c1397ad, Apache-2.0). Minecraft Java
+# 1.21.1 NeoForge; the port targets Horizon 26.3 at the pin in horizon-mod.toml.
+# Clean-room Rust rewrite from the mod's behaviour (notes.md); Apache-2.0 with
+# upstream credit travels with it.
+name = "invtweaks"
+version = "0.1.9"
 edition = "2024"
-license = "MIT"
-description = "More Overlays Updated for Horizon: chunk-boundary and light/mob-spawn client overlays"
+license = "Apache-2.0"
+description = "Inventory HUD Tweaks for Horizon: server-side inventory sorting and stack condensing from Inventory Tweaks ReFoxed"
 publish = false
 
 [dependencies]
-# The pinned SDK's API crate, fetched into .horizon/sdk/ by any `cargo horizon-mod` command.
+# The pinned SDK's API crate, fetched into .horizon/sdk/ by any `cargo horizon-mod` command (the
+# launcher builds against its own copy of the same build). No other dependency is allowed (R9).
 horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
