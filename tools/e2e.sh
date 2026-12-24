@@ -11,8 +11,8 @@
 # must show none of them, and the SELFTEST run must reject the real values.
 set -uo pipefail
 
-CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
-PORT=$CLONE/ports/moreoverlays
+CLONE=${CLONE:-$PWD}
+PORT=${PORT:-$CLONE}
 CTL=${CTL:-$CLONE/ports/_shared/bin/horizon-ee172b7/horizon-ctl}
 GAME=${GAME:-}
 CONTROL_GAME=${CONTROL_GAME:-}
@@ -708,6 +708,20 @@ check_scan_field() { # label pattern
     fi
 }
 
+check_scan_types_field() { # label pattern
+    local label=$1 pat=$2 got
+    GAME_LOG=${SOCK%.sock}.log
+    got=$(grep -o 'moreoverlays: light scan types .*' "$GAME_LOG" 2>/dev/null | tail -1)
+    echo "  parsed scan types readback: ${got:-none}"
+    if [ "$SELFTEST" = 1 ]; then
+        if [[ "$got" =~ $pat ]]; then
+            phase_fail "$label (selftest): expected $pat to be absent, got ${got:-none}"
+        fi
+    else
+        [[ "$got" =~ $pat ]] || fail "$label: expected $pat, got ${got:-none}"
+    fi
+}
+
 veto_line() {
     GAME_LOG=${SOCK%.sock}.log
     grep -o 'moreoverlays: light pass veto .*' "$GAME_LOG" 2>/dev/null | tail -1
@@ -788,13 +802,25 @@ dims_leg() { # tag game_dir
     local p0 p1
     write_dims_config "$dir" "dims roof, simple check" true true
     ctl wait 100 >/dev/null
+    # The jar's typesToCheck predicate is canSummon() && MONSTER
+    # (LightScannerVanilla.lambda$new$0, javap). At ee172b7 the pin exposes
+    # entity_type_classification(kind) -> Option<MobCategory>; the remaining
+    # canSummon() conjunct has no registered-type read. The independent oracle
+    # is the prepared 26.4.1 entity-types.json: 46 entries carry
+    # "category": "monster" (including minecraft:ender_dragon, whose category
+    # the host returns explicitly), whereas instanceof Enemy admitted 42.
     check_scan_field "$tag simple list" 'simpleCheck=true.*placementTypes=1$'
     p0=$(placement_count)
     echo "  placement vetoes with the zombie alone: ${p0:-none}"
     expect_ge "$tag simple placement" "${p0:-0}" 1
     write_dims_config "$dir" "dims roof, full check" false true
     ctl wait 100 >/dev/null
-    check_scan_field "$tag full list" 'simpleCheck=false.*placementTypes=([2-9]|[0-9]{2,})$'
+    check_scan_field "$tag full list" 'simpleCheck=false.*placementTypes=46$'
+    check_scan_types_field "$tag full types count" 'types=46 '
+    for missed in minecraft:zombie_horse minecraft:camel_husk \
+                  minecraft:zombie_nautilus minecraft:ender_dragon; do
+        check_scan_types_field "$tag full types $missed" "$missed"
+    done
     p1=$(placement_count)
     echo "  placement vetoes with the full list: ${p1:-none}"
     expect_less "$tag full placement" "${p1:-0}" "${p0:-0}"

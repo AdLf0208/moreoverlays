@@ -1,6 +1,6 @@
 id = "moreoverlays"
 name = "More Overlays Updated"
-version = "0.1.29"
+version = "0.1.30"
 description = """A port of More Overlays Updated 1.24.2 for Horizon. Carries both client renderers: the
 chunk-boundary overlay (four modes NONE/CORNERS/GRID/REGIONS on the jar's F9 key, edge red 0xFF0000,
 grid green 0x00FF00, middle yellow 0xFFFF00) and the light/mob-spawn overlay. F7 toggles the light overlay
@@ -68,7 +68,7 @@ the feet cell and the headroom must be valid empty-spawn blocks (not a full cube
 no fluid), and the type's spawn AABB, built from its registered dimensions, must
 be collision-free; the parsed light pass veto line names the empty-spawn counter
 (`empty=<n>`) beside the placement count; `/moreoverlays dims <entity>` and
-`/moreoverlays placement <entity> [x y z]` print the parsed readbacks."""
+`/moreoverlays placement <entity> [x y z]` print the parsed readbacks. The `typesToCheck` list now reads `KeysHost::entity_type_category` at ee172b7 and keeps every `MobCategory::Monster` type (46 at 26.4.1, including zombie horse, camel husk, zombie nautilus and ender dragon) instead of the `instanceof Enemy` approximation (42); the parsed `light scan types` line names the ids. The `EntityType.canSummon()` conjunct has no registered-type read at this pin and stays a recorded gap."""
 authors = ["feldim2425", "RiDGo8", "AdLf0208"]
 api = "0.2"
 side = "client"

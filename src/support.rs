@@ -9,22 +9,23 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use mod_api::client::widgets::{Button, Outcome, TextField, WidgetId, Widgets};
 use mod_api::{
     BlockState, ClientHost, Command, CommandEvent, ConfigPath, DrawContext, Flow, HostBlockStates,
-    InputKeyEvent, KeyAction, LevelRef, LightLayer, RegisterClientCommandsEvent, RenderLevelStage,
-    RenderLevelStageEvent, ScreenCharTypedPreEvent, ScreenClosingEvent, ScreenKeyPressedPreEvent,
-    ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
+    InputKeyEvent, KeyAction, LevelRef, LightLayer, MobCategory, RegisterClientCommandsEvent,
+    RenderLevelStage, RenderLevelStageEvent, ScreenCharTypedPreEvent, ScreenClosingEvent,
+    ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
     ScreenMouseDraggedPreEvent, ScreenRenderPostEvent, Text, WorldDepth, WorldLine,
 };
 
 use crate::runtime::{
-    ChunkConfig, ChunkSpans, CollisionFacts, CollisionVerdict, ConfigScreen, FieldKind, FileStamp,
-    LightConfig, LightSample, OverlayConfig, Reload, RenderMode, SCAN_CELLS_PER_FRAME,
-    SCREEN_TITLE, ScanVolume, SpawnDims, below_box_cells, biome_has_monsters, candidate_ids,
-    check_collision, chunk_action_bar, chunk_spans, config_text, dims_readback, early_mode,
-    facing_from_yaw, headroom_box, is_air_name, is_full_block, is_pause_screen, light_action_bar,
-    light_overlay, liquid_in_box, monster_entries, next_batch, opaque, parse_config,
-    pause_readback, placement_ok, placement_readback, plan_light, plan_lines, plane_y,
-    reload_decision, scan_due, scan_volume, should_check, should_stat, sorted_by_box, spawn_box,
-    spawn_dimensions_scale, spawn_list_readback, test_box, tick_counter_advances, yaw_turned,
+    ChunkConfig, ChunkSpans, CollisionFacts, CollisionVerdict, ConfigScreen, EntityCategory,
+    FieldKind, FileStamp, LightConfig, LightSample, OverlayConfig, Reload, RenderMode,
+    SCAN_CELLS_PER_FRAME, SCREEN_TITLE, ScanVolume, SpawnDims, below_box_cells, biome_has_monsters,
+    candidate_ids, check_collision, chunk_action_bar, chunk_spans, config_text, dims_readback,
+    early_mode, facing_from_yaw, headroom_box, is_air_name, is_full_block, is_pause_screen,
+    light_action_bar, light_overlay, liquid_in_box, monster_entries, monster_type_ids, next_batch,
+    opaque, parse_config, pause_readback, placement_ok, placement_readback, plan_light, plan_lines,
+    plane_y, reload_decision, scan_due, scan_volume, should_check, should_stat, sorted_by_box,
+    spawn_box, spawn_dimensions_scale, spawn_list_readback, test_box, tick_counter_advances,
+    yaw_turned,
 };
 use crate::runtime::{
     SpawnMode, is_sturdy_top, number_cell, number_volume, plan_numbers, scan_origin, spawn_mode,
@@ -93,22 +94,38 @@ fn placement_type(host: &dyn ClientHost, id: &str) -> Option<PlacementType> {
 /// zombie alone under `light.simpleCheck`, smallest spawn box first so an
 /// open cell answers with one collision query.
 ///
-/// The pin lists the entity registry by id (`KeysHost::registry_entries`) but
-/// exposes no id -> `MobCategory` read (a key's category is readable, its id
-/// is backend-only), so the port takes the closest supported classification:
-/// `EntitiesHost::entity_type_is_enemy` (`instanceof Enemy`). It is the monster
-/// set minus the three monster-category types whose class is no `Enemy`
-/// (zombie horse, camel husk, zombie nautilus) - a recorded approximation.
+/// ee172b7's `KeysHost` exposes `entity_type_keys`, `entity_type_key_id` and
+/// `entity_type_category` (Side: both, Metadata), the jar's
+/// `EntityType.getCategory()` by registered type; `runtime::monster_type_ids`
+/// applies the MONSTER half. The remaining `EntityType.canSummon()` conjunct
+/// has no registered-type read at this pin
+/// (`GeneralEntityTypeDeclaration.summonable` covers mod general types only),
+/// so it stays a recorded gap.
 fn placement_types(host: &dyn ClientHost, simple_check: bool) -> Vec<PlacementType> {
     let monsters: Vec<String> = if simple_check {
         Vec::new()
     } else {
-        host.registry_entries("minecraft:entity_type")
-            .unwrap_or_default()
+        let entries: Vec<(String, EntityCategory)> = host
+            .entity_type_keys()
+            .into_iter()
+            .filter_map(|key| {
+                let id = host.entity_type_key_id(key);
+                if id.is_empty() {
+                    return None;
+                }
+                let category = match host.entity_type_category(key) {
+                    Some(MobCategory::Monster) => EntityCategory::Monster,
+                    Some(_) => EntityCategory::Other,
+                    None => EntityCategory::Unknown,
+                };
+                Some((id, category))
+            })
+            .collect();
+        let refs: Vec<(&str, EntityCategory)> = entries
             .iter()
-            .map(|id| id.to_string())
-            .filter(|id| host.entity_type_is_enemy(id))
-            .collect()
+            .map(|(id, category)| (id.as_str(), *category))
+            .collect();
+        monster_type_ids(&refs)
     };
     let rows: Vec<(PlacementType, SpawnDims)> = candidate_ids(simple_check, &monsters)
         .iter()
@@ -244,6 +261,12 @@ impl Scan {
             origin[2],
             yaw,
             self.types.len()
+        );
+        let ids: Vec<&str> = self.types.iter().map(|t| t.id.as_str()).collect();
+        println!(
+            "moreoverlays: light scan types count={} {}",
+            ids.len(),
+            ids.join(" ")
         );
     }
 }

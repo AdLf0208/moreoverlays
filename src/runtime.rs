@@ -2123,6 +2123,32 @@ pub fn sorted_by_box<T>(mut rows: Vec<(T, SpawnDims)>) -> Vec<(T, SpawnDims)> {
     rows
 }
 
+/// The `MONSTER` half of `EntityType.getCategory()` for one registered type
+/// (`MobCategory` in the pin, reduced to the one distinction the jar's
+/// `typesToCheck` predicate reads). `Unknown` means the id names no mob type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntityCategory {
+    /// `MobCategory::Monster`.
+    Monster,
+    /// Any other `MobCategory` (`Creature`, `Misc`, ...).
+    Other,
+    /// The id is not a registered mob type at all.
+    Unknown,
+}
+
+/// The jar's `typesToCheck` predicate `canSummon() && getCategory() == MONSTER`
+/// over the registry's ids and their read categories, in registry order. At
+/// ee172b7 the pin exposes `KeysHost::entity_type_category` but no
+/// `canSummon()` read for a registered type, so the summonable conjunct stays
+/// a recorded gap and this applies the category half to every registered type.
+pub fn monster_type_ids(entries: &[(&str, EntityCategory)]) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|(_, category)| *category == EntityCategory::Monster)
+        .map(|(id, _)| (*id).to_owned())
+        .collect()
+}
+
 /// The jar's candidate ids: the zombie alone under `simpleCheck`
 /// (`EntityType.ZOMBIE`), else the monster list the caller read from the
 /// registry.
@@ -3665,6 +3691,39 @@ mod tests {
             !should_check(false, false, false),
             "a biome without monster spawners vetoes the column"
         );
+    }
+
+    #[test]
+    fn monster_type_ids_keeps_every_monster_category_type_in_registry_order() {
+        let entries = [
+            ("minecraft:zombie", EntityCategory::Monster),
+            ("minecraft:zombie_horse", EntityCategory::Monster),
+            ("minecraft:camel_husk", EntityCategory::Monster),
+            ("minecraft:zombie_nautilus", EntityCategory::Monster),
+            ("minecraft:ender_dragon", EntityCategory::Monster),
+            ("minecraft:cow", EntityCategory::Other),
+            ("minecraft:item", EntityCategory::Unknown),
+        ];
+        assert_eq!(
+            monster_type_ids(&entries),
+            vec![
+                "minecraft:zombie",
+                "minecraft:zombie_horse",
+                "minecraft:camel_husk",
+                "minecraft:zombie_nautilus",
+                "minecraft:ender_dragon",
+            ],
+            "the MONSTER category includes non-Enemy undead types and the dragon"
+        );
+    }
+
+    #[test]
+    fn monster_type_ids_empty_when_no_registered_type_is_a_monster() {
+        let entries = [
+            ("minecraft:cow", EntityCategory::Other),
+            ("minecraft:item", EntityCategory::Unknown),
+        ];
+        assert!(monster_type_ids(&entries).is_empty(), "no MONSTER types");
     }
 
     #[test]
