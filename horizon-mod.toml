@@ -1,22 +1,80 @@
 id = "moreoverlays"
 name = "More Overlays Updated"
-version = "0.1.2"
+version = "0.1.29"
 description = """A port of More Overlays Updated 1.24.2 for Horizon. Carries both client renderers: the
 chunk-boundary overlay (four modes NONE/CORNERS/GRID/REGIONS on the jar's F9 key, edge red 0xFF0000,
-grid green 0x00FF00, middle yellow 0xFFFF00) and the light/mob-spawn overlay. F7 cycles the light overlay
-off -> crosses -> numbers; each scanned cell's stored block/sky light is read from the client level and
+grid green 0x00FF00, middle yellow 0xFFFF00) and the light/mob-spawn overlay. F7 toggles the light overlay
+on and off (the jar's one enabled flag); rendersettings.spawn_numbers selects its renderer, crosses or
+numbers; each scanned cell's stored block/sky light is read from the client level and
 mapped by the jar's own getSpawnModeAt rule: lit/safe (no cross, green number), dark with sky (yellow
 cross), dark without sky (red cross). Slice 3 reads the package's own config file
 (config/moreoverlays/config.cfg): light.saveLevel, the light.* ranges, spawn_numbers, the render_*
 colours and the chunkbounds settings all come from the file, clamped to the jar's declared ranges,
-with the jar's defaults when the file is absent. The JEI item-search overlay and the config screen
-stay unported."""
+with the jar's defaults when the file is absent. The jar's own TOML paths are accepted too
+(rendersettings.spawn_always_color/spawn_night_color/spawn_safe_color and the
+[lightoverlay]/[chunkbounds]/[rendersettings] sections with their bare keys), so a pack
+that carries the Java mod's values keeps them. The light scan covers the jar's
+configured volume (light.uprange/downrange/hrange, with its behind-the-player clamp),
+spread over frames by a measured read budget, restarted on the jar's own update cadence:
+one scan every max(1, light.update_interval_frames) client ticks, at once when the player
+moved or turned more than 15 degrees, and the tick counter restarts when F7 enables the overlay; the parsed pause readback carries that counter, so a paused entry/exit pair proves it stood still while the creative inventory's pair rises.
+light.ignoreLayer now also skips the
+headroom test, as the jar's checkCollision does. The collision test is the jar's exact
+one: the 0.3..0.7 middle column and its one-block-up copy must be collision- and
+liquid-free, so a water or snow-layer cell draws no cross. The two below-block tests
+are the jar's too: an empty block below vetoes the cell, and the 2x2x2 box of the
+block below must hold no liquid, so a waterlogged slab under a spawnable cell stops
+its cross. The block light is tested first, as the jar does: a cell at saveLevel is
+Safe before every veto, so its number is drawn over a liquid or under a ceiling.
+rendersettings.spawn_number_scale sizes the number glyphs (the jar's nine-pixel
+font line times the setting, declared 0.07 within 0.005..0.5) and
+rendersettings.spawn_line_width is the cross renderer's world-line width, read
+as the jar's fractional double (declared 2.0 within 0.0..1.7976931348623157E308:
+the whole non-negative double line, saturated at the platform's f32 ceiling and
+drawn at the smallest renderable width when the jar's own zero is configured;
+the draw itself is bounded at 4096 px, where a line already covers the view and
+the literal f32 ceiling was measured to collapse the quad). The number glyphs
+keep a fixed stroke width: the jar draws the block-light string with its Font
+and never reads that setting. The chunk ring is the jar's own
+mapping: chunkbounds.radius widens the red renderEdge lattice around the current
+chunk, whose four boundaries are the green renderGrid lines, chunkbounds.middle
+is the yellow middle cross and rendersettings.chunk_line_thick doubles every
+line width; the parsed `config loaded` line names all three adopted values. The
+config screen is the jar's own: `/moreoverlays config` opens a screen of the
+mod's own (the pin's mod_screen_open) with the jar's three ported categories
+(Light Overlay, Chunk Boundaries, Render Settings) as pages of toggle buttons
+and value fields; a row edits a draft and Save is the only writer, exactly as
+the jar's ConfigScreen.save is, with Undo back to the file's baseline and
+Reset to the jar's defaults. The JEI item-search overlay stays unported. The number
+renderer keeps its own cell set (the jar's NumberOverlayRenderer): the full hrange
+square without the behind clamp, a sturdy block below, a non-full cell, and block
+light != 0 or a cell the scanner cached, without the collision or placement vetoes.
+Both toggles announce on the action bar as the jar does: F9 shows
+"Chunk Border Overlay: <MODE>" in red and F7 "Light Overlay Enabled/Disabled" in
+yellow, through the pin's ClientHost::show_action_bar. The spawn-list gate (the
+jar's shouldCheck) reads the client biome and its MONSTER spawners and prints the
+parsed biome=<id> monsters=<n> shouldCheck=<bool> readback: on a client it always
+passes, exactly as the jar returns before it reads the setting. Both client
+passes take their origin from the same floored feet cell (the jar's
+`player.blockPosition`), so a pose on a slab scans the feet layer, not the
+eye's cell. Every chunk line is the jar's vertical segment, not a flattened
+horizontal one: the lattice posts and the middle marker span
+min(minY, 0)..levelHeight and the current chunk's grid boundary minY..maxY,
+centred on the truncated feet y with levelHeight the level's own height; the
+parsed chunk spans readback names both. The placement gate is the jar's own
+ON_GROUND test for every summonable monster type (the zombie alone under
+light.simpleCheck): the block below must be a valid spawn surface for the type,
+the feet cell and the headroom must be valid empty-spawn blocks (not a full cube,
+no fluid), and the type's spawn AABB, built from its registered dimensions, must
+be collision-free; the parsed light pass veto line names the empty-spawn counter
+(`empty=<n>`) beside the placement count; `/moreoverlays dims <entity>` and
+`/moreoverlays placement <entity> [x y z]` print the parsed readbacks."""
 authors = ["feldim2425", "RiDGo8", "AdLf0208"]
 api = "0.2"
 side = "client"
 capabilities = ["registries"]
 
 [native]
-game = "26.3"
-horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
-mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
+game = "26.4.1"
+horizon = "ee172b7b26ebc080a62d0914363e5e3c4de68c84"
+mixins = "4b21053b491513f3991272cca1898e39889de06c"

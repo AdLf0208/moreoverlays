@@ -1,15 +1,15 @@
-# Package receipt — moreoverlays 0.1.2
+# Package receipt — moreoverlays 0.1.29
 
 | field | value |
 |---|---|
-| version | `0.1.2` |
+| version | `0.1.29` |
 | file | `moreoverlays.hmod` |
-| bytes | 22,582 |
-| sha256 | `564ed023b56b5124c2976d313e7739d7d55014f008a08e127ff60920bde3cdfe` |
+| bytes | 80,692 |
+| sha256 | `a11db19b383dd34b6854596ee515eeca16cae32bb385c06686cfe360ec977aef` |
 | source | this tag — the tree here is the source that produced the archive |
 | game | 26.3 |
-| horizon | `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` |
-| horizon-mixins | `e59da9094f0c2fdda6c627fe9eff22dec6a906f0` |
+| horizon | `ee172b7b26ebc080a62d0914363e5e3c4de68c84` |
+| horizon-mixins | `4b21053b491513f3991272cca1898e39889de06c` |
 
 ## Verification of these exact bytes
 

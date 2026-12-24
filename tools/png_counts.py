@@ -77,7 +77,27 @@ def count(path: str, box: str = "") -> dict:
         # the colour rule, so the light legs sample below it. The chunk legs use
         # the original box (their coloured lines sit higher in the frame).
         y0 = int(height * 0.30)
+    if box == "bar":
+        # The action-bar differential: the band above the hotbar that can hold
+        # the overlay message at any GUI scale (the pin translates it to
+        # `guiHeight - 68`, four pixels above that for the text itself), while
+        # the top of the frame - where the "New Recipe(s) Unlocked!" toast
+        # animates - is excluded. A frame pair (message shown vs expired) is
+        # compared, so static world and HUD pixels cancel and the delta is the
+        # text.
+        x0, x1 = int(width * 0.15), int(width * 0.85)
+        y0, y1 = int(height * 0.55), int(height * 0.95)
+    if box == "low":
+        # The sealed-cavity frames put their crosses below the light box (the
+        # cavity is two blocks under the eye) while the hotbar and the held item
+        # sit at the bottom and the right. Sample the middle-lower world region:
+        # wide enough for the cavity field, clear of both.
+        x1 = int(width * 0.70)
+        y0 = int(height * 0.30)
+        y1 = int(height * 0.90)
     red = green = yellow = blue = 0
+    red_rows_seen: set[int] = set()
+    red_cols_seen: set[int] = set()
     for y in range(y0, y1):
         row = y * width * channels
         for x in range(x0, x1):
@@ -88,14 +108,27 @@ def count(path: str, box: str = "") -> dict:
                 continue
             if r > 120 and r > g + 60 and r > b + 60:
                 red += 1
+                red_rows_seen.add(y)
+                red_cols_seen.add(x)
             elif g > 120 and g > r + 60 and g > b + 60:
                 green += 1
             elif b > 120 and b > r + 60 and b > g + 60:
                 blue += 1
             elif r > 120 and g > 120 and b < r - 60 and b < g - 60 and abs(r - g) < 90:
                 yellow += 1
+    # The red pixels' rows and columns: a plane that moves vertically moves
+    # red_mean even when the count barely changes, and a vertical post covers
+    # many rows of few columns where a horizontal band is the opposite.
+    red_rows = sorted(red_rows_seen)
+    red_cols = sorted(red_cols_seen)
+    red_mean = round(sum(red_rows) / len(red_rows)) if red_rows else -1
     return {"width": width, "height": height, "region": [x0, y0, x1, y1],
-            "red": red, "green": green, "yellow": yellow, "blue": blue}
+            "red": red, "green": green, "yellow": yellow, "blue": blue,
+            "red_rows": [red_rows[0], red_rows[-1]] if red_rows else [-1, -1],
+            "red_row_count": len(red_rows),
+            "red_cols": [red_cols[0], red_cols[-1]] if red_cols else [-1, -1],
+            "red_col_count": len(red_cols),
+            "red_mean": red_mean}
 
 
 if __name__ == "__main__":
